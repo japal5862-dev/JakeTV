@@ -66,7 +66,7 @@ def api():
             "username": user,
             "auth": 1,
             "status": "Active",
-            "exp_date": None,
+            "exp_date": "4102444800",
             "is_trial": "0",
             "active_cons": "0",
             "max_connections": "1",
