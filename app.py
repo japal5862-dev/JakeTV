@@ -39,8 +39,7 @@ def channels():
 
 movies = {
     1: {
-        "name": "Big Buck Bunny",
-        "url": "https://storage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4"
+    "url": "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4"
     },
     2: {
         "name": "Sintel",
