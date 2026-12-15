@@ -33,8 +33,10 @@ def channels():
 
     for line in lines:
         line = line.strip()
+
         if line.startswith("#EXTINF"):
             name = line.rsplit(",", 1)[-1].strip()
+
         elif line.startswith(("https://", "http://")):
             items.append((name, line))
 
@@ -60,8 +62,8 @@ def category(title):
     keywords = {
         "11": ["ufo", "alien", "flying saucer"],
         "6": ["history", "ancient", "egypt", "archaeology"],
-        "7": ["space", "nasa", "astronomy", "science"],
         "3": ["science fiction", "sci-fi"],
+        "7": ["space", "nasa", "astronomy", "science"],
         "4": ["horror", "vampire", "monster"],
         "5": ["comedy", "comedian"],
         "9": ["cartoon", "animation", "animated"],
@@ -77,13 +79,15 @@ def category(title):
     return "12"
 
 def stable_id(identifier):
-    return int(hashlib.sha256(
-        identifier.encode()
-    ).hexdigest()[:7], 16) + 1000
+    return int(
+        hashlib.sha256(
+            identifier.encode()
+        ).hexdigest()[:7], 16
+    ) + 1000
 
 def fetch_json(url):
     req = Request(url, headers={
-        "User-Agent": "JakeTV/3.1",
+        "User-Agent": "JakeTV/3.2",
         "Accept": "application/json"
     })
 
@@ -127,15 +131,14 @@ def movies():
         }
     }
 
-    query = "mediatype:movies AND licenseurl:[* TO *]"
-
     params = urlencode({
-        "q": query,
+        "q": "mediatype:movies AND licenseurl:[* TO *]",
         "fl[]": [
             "identifier",
             "title",
             "subject",
-            "licenseurl"
+            "licenseurl",
+            "creator"
         ],
         "rows": 500,
         "page": 1,
@@ -155,6 +158,7 @@ def movies():
         print("Archive results:", len(docs), flush=True)
 
         for doc in docs:
+
             if not open_license(doc.get("licenseurl", "")):
                 continue
 
@@ -172,7 +176,9 @@ def movies():
                 "identifier": identifier,
                 "category": category(title + " " + subject),
                 "icon": "https://archive.org/services/img/" + quote(identifier),
-                "url": ""
+                "url": "",
+                "creator": str(doc.get("creator", "")),
+                "license": str(doc.get("licenseurl", ""))
             }
 
         print("Imported movies:", len(items) - 1, flush=True)
@@ -183,14 +189,17 @@ def movies():
         if catalogue:
             return catalogue
 
-    if len(items) > 1:
-        catalogue = items
-        catalogue_time = time.time()
+    catalogue = items
+    catalogue_time = time.time()
 
-    return items
+    if len(items) == 1:
+        catalogue_time -= 3540
+
+    return catalogue
 
 @lru_cache(maxsize=512)
 def resolve_video(identifier):
+
     data = fetch_json(
         "https://archive.org/metadata/" + quote(identifier)
     )
@@ -203,6 +212,7 @@ def resolve_video(identifier):
     files = []
 
     for file in data.get("files", []):
+
         name = file.get("name", "")
 
         if (
@@ -229,6 +239,7 @@ def resolve_video(identifier):
     return None
 
 def movie_url(mid):
+
     item = movies().get(mid)
 
     if not item:
@@ -239,7 +250,9 @@ def movie_url(mid):
 
     try:
         url = resolve_video(item["identifier"])
-    except Exception:
+
+    except Exception as error:
+        print("Playback error:", repr(error), flush=True)
         abort(503)
 
     if not url:
@@ -249,10 +262,11 @@ def movie_url(mid):
 
 @app.route("/")
 def home():
-    return "JakeTV 3.1 is online"
+    return "JakeTV 3.2 is online"
 
 @app.route("/player_api.php")
 def api():
+
     user = request.args.get("username")
     password = request.args.get("password")
 
@@ -313,6 +327,7 @@ def api():
         ])
 
     if action == "get_vod_info":
+
         mid = request.args.get("vod_id", type=int)
         item = movies().get(mid)
 
@@ -322,7 +337,12 @@ def api():
         return jsonify({
             "info": {
                 "name": item["name"],
-                "plot": "Openly licensed video",
+                "plot": (
+                    "Openly licensed video. Creator: "
+                    + item.get("creator", "")
+                    + " License: "
+                    + item.get("license", "")
+                ),
                 "movie_image": item["icon"]
             },
             "movie_data": {
@@ -357,6 +377,7 @@ def api():
         ])
 
     if action == "get_series_info":
+
         sid = request.args.get("series_id")
 
         if sid not in categories:
@@ -421,25 +442,31 @@ def api():
 
 @app.route("/live/<user>/<password>/<stream>")
 def live(user, password, stream):
+
     if not authorised(user, password):
         abort(403)
 
     try:
         index = int(stream.split(".")[0]) - 1
+
         if index < 0:
             abort(404)
+
         return redirect(channels()[index][1])
+
     except (ValueError, IndexError):
         abort(404)
 
 @app.route("/movie/<user>/<password>/<stream>")
 @app.route("/series/<user>/<password>/<stream>")
 def video(user, password, stream):
+
     if not authorised(user, password):
         abort(403)
 
     try:
         mid = int(stream.split(".")[0])
+
     except ValueError:
         abort(404)
 
