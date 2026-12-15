@@ -5,9 +5,13 @@ import time
 from functools import lru_cache
 from urllib.request import urlopen, Request
 from urllib.parse import urlencode, quote
+from concurrent.futures import ThreadPoolExecutor
+from threading import Thread, Lock
 from flask import Flask, request, jsonify, redirect, abort
 
 app = Flask(__name__)
+
+VERSION = "3.3"
 
 def authorised(user, password):
     return (
@@ -15,6 +19,14 @@ def authorised(user, password):
         and user == os.getenv("TV_USERNAME")
         and password == os.getenv("TV_PASSWORD")
     )
+
+def fetch_json(url):
+    req = Request(url, headers={
+        "User-Agent": "JakeTV/3.3",
+        "Accept": "application/json"
+    })
+    with urlopen(req, timeout=10) as response:
+        return json.load(response)
 
 @lru_cache(maxsize=1)
 def channels():
@@ -80,19 +92,9 @@ def category(title):
 
 def stable_id(identifier):
     return int(
-        hashlib.sha256(
-            identifier.encode()
-        ).hexdigest()[:7], 16
+        hashlib.sha256(identifier.encode()).hexdigest()[:7],
+        16
     ) + 1000
-
-def fetch_json(url):
-    req = Request(url, headers={
-        "User-Agent": "JakeTV/3.2",
-        "Accept": "application/json"
-    })
-
-    with urlopen(req, timeout=12) as response:
-        return json.load(response)
 
 def open_license(value):
     if isinstance(value, list):
@@ -112,161 +114,219 @@ def open_license(value):
         )
     )
 
-catalogue = {}
-catalogue_time = 0
-
-def movies():
-    global catalogue, catalogue_time
-
-    if catalogue and time.time() - catalogue_time < 3600:
-        return catalogue
-
-    items = {
-        1: {
-            "name": "Playback Test",
-            "url": "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4",
-            "category": "12",
-            "identifier": "",
-            "icon": ""
-        }
+catalogue = {
+    1: {
+        "name": "Playback Test",
+        "url": "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4",
+        "category": "12",
+        "icon": "",
+        "creator": "",
+        "license": "CC0"
     }
+}
 
-    params = urlencode({
-        "q": "mediatype:movies AND licenseurl:[* TO *]",
-        "fl[]": [
-            "identifier",
-            "title",
-            "subject",
-            "licenseurl",
-            "creator"
-        ],
-        "rows": 500,
-        "page": 1,
-        "output": "json"
-    }, doseq=True)
+catalogue_time = 0
+loading = False
+catalogue_lock = Lock()
+
+def check_video(url):
+    try:
+        req = Request(url, headers={
+            "User-Agent": "JakeTV/3.3",
+            "Range": "bytes=0-1023"
+        })
+
+        with urlopen(req, timeout=8) as response:
+            content_type = response.headers.get(
+                "Content-Type", ""
+            ).lower()
+
+            return (
+                response.status in (200, 206)
+                and (
+                    "video/mp4" in content_type
+                    or "application/octet-stream" in content_type
+                )
+            )
+
+    except Exception:
+        return False
+
+def prepare_movie(doc):
+    try:
+        identifier = doc.get("identifier")
+
+        if not identifier:
+            return None
+
+        if not open_license(doc.get("licenseurl", "")):
+            return None
+
+        data = fetch_json(
+            "https://archive.org/metadata/"
+            + quote(identifier, safe="")
+        )
+
+        metadata = data.get("metadata", {})
+
+        if not open_license(metadata.get("licenseurl", "")):
+            return None
+
+        candidates = []
+
+        for file in data.get("files", []):
+            name = file.get("name", "")
+            fmt = str(file.get("format", "")).lower()
+
+            if (
+                name.lower().endswith(".mp4")
+                and not file.get("private")
+                and (
+                    "h.264" in fmt
+                    or "mpeg4" in fmt
+                    or "h264" in fmt
+                )
+            ):
+                candidates.append(file)
+
+        candidates.sort(
+            key=lambda f: "h.264" in str(
+                f.get("format", "")
+            ).lower(),
+            reverse=True
+        )
+
+        for file in candidates[:3]:
+            url = (
+                "https://archive.org/download/"
+                + quote(identifier, safe="")
+                + "/"
+                + quote(file["name"], safe="/")
+            )
+
+            if not check_video(url):
+                continue
+
+            title = str(doc.get("title", identifier))
+            subject = str(doc.get("subject", ""))
+
+            return stable_id(identifier), {
+                "name": title,
+                "url": url,
+                "category": category(title + " " + subject),
+                "icon": (
+                    "https://archive.org/services/img/"
+                    + quote(identifier, safe="")
+                ),
+                "creator": str(metadata.get("creator", "")),
+                "license": str(metadata.get("licenseurl", ""))
+            }
+
+    except Exception as error:
+        print("Skipped video:", repr(error), flush=True)
+
+    return None
+
+def import_catalogue():
+    global catalogue_time, loading
 
     try:
+        params = urlencode({
+            "q": "mediatype:movies AND licenseurl:[* TO *]",
+            "fl[]": [
+                "identifier",
+                "title",
+                "subject",
+                "licenseurl"
+            ],
+            "rows": 500,
+            "page": 1,
+            "output": "json"
+        }, doseq=True)
+
         data = fetch_json(
-            "https://archive.org/advancedsearch.php?" + params
+            "https://archive.org/advancedsearch.php?"
+            + params
         )
 
         if "response" not in data:
             raise ValueError(str(data)[:500])
 
-        docs = data["response"]["docs"]
+        docs = [
+            doc for doc in data["response"]["docs"]
+            if open_license(doc.get("licenseurl", ""))
+        ]
 
-        print("Archive results:", len(docs), flush=True)
+        print("Checking candidates:", len(docs), flush=True)
 
-        for doc in docs:
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            for result in executor.map(prepare_movie, docs):
+                if result:
+                    mid, item = result
 
-            if not open_license(doc.get("licenseurl", "")):
-                continue
+                    with catalogue_lock:
+                        catalogue[mid] = item
 
-            identifier = doc.get("identifier")
-
-            if not identifier:
-                continue
-
-            title = str(doc.get("title", identifier))
-            subject = str(doc.get("subject", ""))
-            mid = stable_id(identifier)
-
-            items[mid] = {
-                "name": title,
-                "identifier": identifier,
-                "category": category(title + " " + subject),
-                "icon": "https://archive.org/services/img/" + quote(identifier),
-                "url": "",
-                "creator": str(doc.get("creator", "")),
-                "license": str(doc.get("licenseurl", ""))
-            }
-
-        print("Imported movies:", len(items) - 1, flush=True)
-
-    except Exception as error:
-        print("Catalogue import error:", repr(error), flush=True)
-
-        if catalogue:
-            return catalogue
-
-    catalogue = items
-    catalogue_time = time.time()
-
-    if len(items) == 1:
-        catalogue_time -= 3540
-
-    return catalogue
-
-@lru_cache(maxsize=512)
-def resolve_video(identifier):
-
-    data = fetch_json(
-        "https://archive.org/metadata/" + quote(identifier)
-    )
-
-    if not open_license(
-        data.get("metadata", {}).get("licenseurl", "")
-    ):
-        return None
-
-    files = []
-
-    for file in data.get("files", []):
-
-        name = file.get("name", "")
-
-        if (
-            name.lower().endswith(".mp4")
-            and not file.get("private")
-        ):
-            files.append(file)
-
-    files.sort(
-        key=lambda f: "h.264" in str(
-            f.get("format", "")
-        ).lower(),
-        reverse=True
-    )
-
-    if files:
-        return (
-            "https://archive.org/download/"
-            + quote(identifier, safe="")
-            + "/"
-            + quote(files[0]["name"], safe="/")
+        print(
+            "Validated movies:",
+            len(catalogue) - 1,
+            flush=True
         )
 
-    return None
-
-def movie_url(mid):
-
-    item = movies().get(mid)
-
-    if not item:
-        abort(404)
-
-    if item["url"]:
-        return item["url"]
-
-    try:
-        url = resolve_video(item["identifier"])
-
     except Exception as error:
-        print("Playback error:", repr(error), flush=True)
-        abort(503)
+        print("Import error:", repr(error), flush=True)
 
-    if not url:
-        abort(404)
+    finally:
+        with catalogue_lock:
+            catalogue_time = time.time()
+            loading = False
 
-    return url
+def movies():
+    global loading
+
+    with catalogue_lock:
+        if (
+            not loading
+            and time.time() - catalogue_time > 3600
+        ):
+            loading = True
+
+            Thread(
+                target=import_catalogue,
+                daemon=True
+            ).start()
+
+        return dict(catalogue)
+
+def active_categories():
+    used = {
+        item["category"]
+        for item in movies().values()
+    }
+
+    return {
+        cid: name
+        for cid, name in categories.items()
+        if cid in used
+    }
 
 @app.route("/")
 def home():
-    return "JakeTV 3.2 is online"
+    movies()
+    return "JakeTV 3.3 is online"
+
+@app.route("/status")
+def status():
+    items = movies()
+
+    return jsonify({
+        "version": VERSION,
+        "movies": len(items) - 1,
+        "loading": loading
+    })
 
 @app.route("/player_api.php")
 def api():
-
     user = request.args.get("username")
     password = request.args.get("password")
 
@@ -298,6 +358,9 @@ def api():
             for i, (name, url) in enumerate(channels(), 1)
         ])
 
+    if action == "get_short_epg":
+        return jsonify({"epg_listings": []})
+
     if action == "get_vod_categories":
         return jsonify([
             {
@@ -305,7 +368,7 @@ def api():
                 "category_name": name,
                 "parent_id": 0
             }
-            for cid, name in categories.items()
+            for cid, name in active_categories().items()
         ])
 
     if action == "get_vod_streams":
@@ -327,7 +390,6 @@ def api():
         ])
 
     if action == "get_vod_info":
-
         mid = request.args.get("vod_id", type=int)
         item = movies().get(mid)
 
@@ -338,12 +400,11 @@ def api():
             "info": {
                 "name": item["name"],
                 "plot": (
-                    "Openly licensed video. Creator: "
-                    + item.get("creator", "")
-                    + " License: "
-                    + item.get("license", "")
+                    "Creator: " + item["creator"]
+                    + " License: " + item["license"]
                 ),
-                "movie_image": item["icon"]
+                "movie_image": item["icon"],
+                "cover_big": item["icon"]
             },
             "movie_data": {
                 "stream_id": mid,
@@ -368,16 +429,15 @@ def api():
                 "name": name + " Collection",
                 "series_id": int(cid),
                 "cover": "",
-                "plot": "Openly licensed video collection",
+                "plot": "Openly licensed videos",
                 "category_id": "20",
                 "rating": "",
                 "last_modified": "1767225600"
             }
-            for cid, name in categories.items()
+            for cid, name in active_categories().items()
         ])
 
     if action == "get_series_info":
-
         sid = request.args.get("series_id")
 
         if sid not in categories:
@@ -408,11 +468,16 @@ def api():
                         "title": item["name"],
                         "container_extension": "mp4",
                         "season": 1,
-                        "info": {},
+                        "info": {
+                            "movie_image": item["icon"],
+                            "plot": (
+                                item["creator"] + " "
+                                + item["license"]
+                            )
+                        },
                         "direct_source": item["url"]
                     }
-                    for n, (mid, item)
-                    in enumerate(entries, 1)
+                    for n, (mid, item) in enumerate(entries, 1)
                 ]
             }
         })
@@ -442,7 +507,6 @@ def api():
 
 @app.route("/live/<user>/<password>/<stream>")
 def live(user, password, stream):
-
     if not authorised(user, password):
         abort(403)
 
@@ -460,7 +524,6 @@ def live(user, password, stream):
 @app.route("/movie/<user>/<password>/<stream>")
 @app.route("/series/<user>/<password>/<stream>")
 def video(user, password, stream):
-
     if not authorised(user, password):
         abort(403)
 
@@ -470,4 +533,9 @@ def video(user, password, stream):
     except ValueError:
         abort(404)
 
-    return redirect(movie_url(mid))
+    item = movies().get(mid)
+
+    if not item:
+        abort(404)
+
+    return redirect(item["url"])
