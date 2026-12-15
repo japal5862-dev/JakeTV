@@ -113,7 +113,7 @@ def api():
                 "container_extension": "mp4",
                 "rating": "",
                 "added": "1767225600",
-                "direct_source": ""
+                "direct_source": movie["url"]
             }
             for i, movie in movies.items()
         ])
