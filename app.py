@@ -1,8 +1,9 @@
 import os
 import json
 import hashlib
+import time
 from functools import lru_cache
-from urllib.request import urlopen
+from urllib.request import urlopen, Request
 from urllib.parse import urlencode, quote
 from flask import Flask, request, jsonify, redirect, abort
 
@@ -59,7 +60,7 @@ def category(title):
     keywords = {
         "11": ["ufo", "alien", "flying saucer"],
         "6": ["history", "ancient", "egypt", "archaeology"],
-        "7": ["space", "nasa", "astronomy", "science documentary"],
+        "7": ["space", "nasa", "astronomy", "science"],
         "3": ["science fiction", "sci-fi"],
         "4": ["horror", "vampire", "monster"],
         "5": ["comedy", "comedian"],
@@ -81,23 +82,41 @@ def stable_id(identifier):
     ).hexdigest()[:7], 16) + 1000
 
 def fetch_json(url):
-    with urlopen(url, timeout=15) as response:
+    req = Request(url, headers={
+        "User-Agent": "JakeTV/3.1",
+        "Accept": "application/json"
+    })
+
+    with urlopen(req, timeout=12) as response:
         return json.load(response)
 
 def open_license(value):
     if isinstance(value, list):
-        value = " ".join(map(str, value))
+        return any(open_license(v) for v in value)
 
-    value = str(value).lower()
+    value = str(value).lower().strip()
 
-    return (
-        "creativecommons.org/publicdomain/" in value
-        or "creativecommons.org/licenses/by/" in value
-        or "creativecommons.org/licenses/by-sa/" in value
+    return any(
+        value.startswith(prefix)
+        for prefix in (
+            "https://creativecommons.org/publicdomain/",
+            "http://creativecommons.org/publicdomain/",
+            "https://creativecommons.org/licenses/by/",
+            "http://creativecommons.org/licenses/by/",
+            "https://creativecommons.org/licenses/by-sa/",
+            "http://creativecommons.org/licenses/by-sa/"
+        )
     )
 
-@lru_cache(maxsize=1)
+catalogue = {}
+catalogue_time = 0
+
 def movies():
+    global catalogue, catalogue_time
+
+    if catalogue and time.time() - catalogue_time < 3600:
+        return catalogue
+
     items = {
         1: {
             "name": "Playback Test",
@@ -108,20 +127,17 @@ def movies():
         }
     }
 
-    query = (
-        'mediatype:movies AND '
-        '(licenseurl:*creativecommons.org/publicdomain/* '
-        'OR licenseurl:*creativecommons.org/licenses/by/* '
-        'OR licenseurl:*creativecommons.org/licenses/by-sa/*)'
-    )
+    query = "mediatype:movies AND licenseurl:[* TO *]"
 
     params = urlencode({
         "q": query,
         "fl[]": [
-            "identifier", "title", "subject",
-            "licenseurl", "collection"
+            "identifier",
+            "title",
+            "subject",
+            "licenseurl"
         ],
-        "rows": 2000,
+        "rows": 500,
         "page": 1,
         "output": "json"
     }, doseq=True)
@@ -131,11 +147,22 @@ def movies():
             "https://archive.org/advancedsearch.php?" + params
         )
 
-        for doc in data["response"]["docs"]:
+        if "response" not in data:
+            raise ValueError(str(data)[:500])
+
+        docs = data["response"]["docs"]
+
+        print("Archive results:", len(docs), flush=True)
+
+        for doc in docs:
             if not open_license(doc.get("licenseurl", "")):
                 continue
 
-            identifier = doc["identifier"]
+            identifier = doc.get("identifier")
+
+            if not identifier:
+                continue
+
             title = str(doc.get("title", identifier))
             subject = str(doc.get("subject", ""))
             mid = stable_id(identifier)
@@ -148,12 +175,21 @@ def movies():
                 "url": ""
             }
 
+        print("Imported movies:", len(items) - 1, flush=True)
+
     except Exception as error:
-        print("Catalogue import:", error, flush=True)
+        print("Catalogue import error:", repr(error), flush=True)
+
+        if catalogue:
+            return catalogue
+
+    if len(items) > 1:
+        catalogue = items
+        catalogue_time = time.time()
 
     return items
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=512)
 def resolve_video(identifier):
     data = fetch_json(
         "https://archive.org/metadata/" + quote(identifier)
@@ -164,6 +200,8 @@ def resolve_video(identifier):
     ):
         return None
 
+    files = []
+
     for file in data.get("files", []):
         name = file.get("name", "")
 
@@ -171,12 +209,22 @@ def resolve_video(identifier):
             name.lower().endswith(".mp4")
             and not file.get("private")
         ):
-            return (
-                "https://archive.org/download/"
-                + quote(identifier, safe="")
-                + "/"
-                + quote(name, safe="/")
-            )
+            files.append(file)
+
+    files.sort(
+        key=lambda f: "h.264" in str(
+            f.get("format", "")
+        ).lower(),
+        reverse=True
+    )
+
+    if files:
+        return (
+            "https://archive.org/download/"
+            + quote(identifier, safe="")
+            + "/"
+            + quote(files[0]["name"], safe="/")
+        )
 
     return None
 
@@ -201,7 +249,7 @@ def movie_url(mid):
 
 @app.route("/")
 def home():
-    return "JakeTV 3.0 is online"
+    return "JakeTV 3.1 is online"
 
 @app.route("/player_api.php")
 def api():
