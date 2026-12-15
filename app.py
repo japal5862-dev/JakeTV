@@ -1,7 +1,9 @@
 import os
-import re
+import json
+import hashlib
 from functools import lru_cache
 from urllib.request import urlopen
+from urllib.parse import urlencode, quote
 from flask import Flask, request, jsonify, redirect, abort
 
 app = Flask(__name__)
@@ -37,29 +39,169 @@ def channels():
 
     return items
 
-movies = {
-    1: {
-    "url": "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4"
-    },
-    2: {
-        "name": "Sintel",
-        "url": "https://storage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4"
-    },
-    3: {
-        "name": "Elephants Dream",
-        "url": "https://storage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4"
-    }
+categories = {
+    "2": "Classic Movies",
+    "3": "Science Fiction",
+    "4": "Horror",
+    "5": "Comedy",
+    "6": "History and Archaeology",
+    "7": "Space and Science",
+    "8": "Documentaries",
+    "9": "Animation",
+    "10": "Classic Television",
+    "11": "UFO and Mysteries",
+    "12": "Other Films"
 }
 
-episodes = {
-    101: movies[1],
-    102: movies[2],
-    103: movies[3]
-}
+def category(title):
+    title = title.lower()
+
+    keywords = {
+        "11": ["ufo", "alien", "flying saucer"],
+        "6": ["history", "ancient", "egypt", "archaeology"],
+        "7": ["space", "nasa", "astronomy", "science documentary"],
+        "3": ["science fiction", "sci-fi"],
+        "4": ["horror", "vampire", "monster"],
+        "5": ["comedy", "comedian"],
+        "9": ["cartoon", "animation", "animated"],
+        "10": ["television", "tv series"],
+        "8": ["documentary"],
+        "2": ["classic", "feature film"]
+    }
+
+    for cid, words in keywords.items():
+        if any(word in title for word in words):
+            return cid
+
+    return "12"
+
+def stable_id(identifier):
+    return int(hashlib.sha256(
+        identifier.encode()
+    ).hexdigest()[:7], 16) + 1000
+
+def fetch_json(url):
+    with urlopen(url, timeout=15) as response:
+        return json.load(response)
+
+def open_license(value):
+    if isinstance(value, list):
+        value = " ".join(map(str, value))
+
+    value = str(value).lower()
+
+    return (
+        "creativecommons.org/publicdomain/" in value
+        or "creativecommons.org/licenses/by/" in value
+        or "creativecommons.org/licenses/by-sa/" in value
+    )
+
+@lru_cache(maxsize=1)
+def movies():
+    items = {
+        1: {
+            "name": "Playback Test",
+            "url": "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4",
+            "category": "12",
+            "identifier": "",
+            "icon": ""
+        }
+    }
+
+    query = (
+        'mediatype:movies AND '
+        '(licenseurl:*creativecommons.org/publicdomain/* '
+        'OR licenseurl:*creativecommons.org/licenses/by/* '
+        'OR licenseurl:*creativecommons.org/licenses/by-sa/*)'
+    )
+
+    params = urlencode({
+        "q": query,
+        "fl[]": [
+            "identifier", "title", "subject",
+            "licenseurl", "collection"
+        ],
+        "rows": 2000,
+        "page": 1,
+        "output": "json"
+    }, doseq=True)
+
+    try:
+        data = fetch_json(
+            "https://archive.org/advancedsearch.php?" + params
+        )
+
+        for doc in data["response"]["docs"]:
+            if not open_license(doc.get("licenseurl", "")):
+                continue
+
+            identifier = doc["identifier"]
+            title = str(doc.get("title", identifier))
+            subject = str(doc.get("subject", ""))
+            mid = stable_id(identifier)
+
+            items[mid] = {
+                "name": title,
+                "identifier": identifier,
+                "category": category(title + " " + subject),
+                "icon": "https://archive.org/services/img/" + quote(identifier),
+                "url": ""
+            }
+
+    except Exception as error:
+        print("Catalogue import:", error, flush=True)
+
+    return items
+
+@lru_cache(maxsize=256)
+def resolve_video(identifier):
+    data = fetch_json(
+        "https://archive.org/metadata/" + quote(identifier)
+    )
+
+    if not open_license(
+        data.get("metadata", {}).get("licenseurl", "")
+    ):
+        return None
+
+    for file in data.get("files", []):
+        name = file.get("name", "")
+
+        if (
+            name.lower().endswith(".mp4")
+            and not file.get("private")
+        ):
+            return (
+                "https://archive.org/download/"
+                + quote(identifier, safe="")
+                + "/"
+                + quote(name, safe="/")
+            )
+
+    return None
+
+def movie_url(mid):
+    item = movies().get(mid)
+
+    if not item:
+        abort(404)
+
+    if item["url"]:
+        return item["url"]
+
+    try:
+        url = resolve_video(item["identifier"])
+    except Exception:
+        abort(503)
+
+    if not url:
+        abort(404)
+
+    return url
 
 @app.route("/")
 def home():
-    return "JakeTV 2.0 is online"
+    return "JakeTV 3.0 is online"
 
 @app.route("/player_api.php")
 def api():
@@ -70,6 +212,7 @@ def api():
         return jsonify({"user_info": {"auth": 0}})
 
     action = request.args.get("action", "")
+    selected = request.args.get("category_id")
 
     if action == "get_live_categories":
         return jsonify([{
@@ -94,96 +237,113 @@ def api():
         ])
 
     if action == "get_vod_categories":
-        return jsonify([{
-            "category_id": "2",
-            "category_name": "Free Movies",
-            "parent_id": 0
-        }])
+        return jsonify([
+            {
+                "category_id": cid,
+                "category_name": name,
+                "parent_id": 0
+            }
+            for cid, name in categories.items()
+        ])
 
     if action == "get_vod_streams":
         return jsonify([
             {
-                "num": i,
-                "name": movie["name"],
-                "stream_id": i,
+                "num": n,
+                "name": item["name"],
+                "stream_id": mid,
                 "stream_type": "movie",
-                "stream_icon": "",
-                "category_id": "2",
+                "stream_icon": item["icon"],
+                "category_id": item["category"],
                 "container_extension": "mp4",
                 "rating": "",
                 "added": "1767225600",
-                "direct_source": movie["url"]
+                "direct_source": item["url"]
             }
-            for i, movie in movies.items()
+            for n, (mid, item) in enumerate(movies().items(), 1)
+            if not selected or selected == item["category"]
         ])
 
     if action == "get_vod_info":
         mid = request.args.get("vod_id", type=int)
-        movie = movies.get(mid)
-        if not movie:
+        item = movies().get(mid)
+
+        if not item:
             return jsonify({})
+
         return jsonify({
             "info": {
-                "name": movie["name"],
-                "plot": "Open film",
-                "movie_image": ""
+                "name": item["name"],
+                "plot": "Openly licensed video",
+                "movie_image": item["icon"]
             },
             "movie_data": {
                 "stream_id": mid,
-                "name": movie["name"],
-                "category_id": "2",
+                "name": item["name"],
+                "category_id": item["category"],
                 "container_extension": "mp4",
-                "direct_source": ""
+                "direct_source": item["url"]
             }
         })
 
     if action == "get_series_categories":
         return jsonify([{
-            "category_id": "3",
-            "category_name": "Free Series",
+            "category_id": "20",
+            "category_name": "Video Collections",
             "parent_id": 0
         }])
 
     if action == "get_series":
-        return jsonify([{
-            "num": 1,
-            "name": "Open Film Collection",
-            "series_id": 1,
-            "cover": "",
-            "plot": "A collection of open films",
-            "category_id": "3",
-            "rating": "",
-            "last_modified": "1767225600"
-        }])
+        return jsonify([
+            {
+                "num": int(cid),
+                "name": name + " Collection",
+                "series_id": int(cid),
+                "cover": "",
+                "plot": "Openly licensed video collection",
+                "category_id": "20",
+                "rating": "",
+                "last_modified": "1767225600"
+            }
+            for cid, name in categories.items()
+        ])
 
     if action == "get_series_info":
-        if request.args.get("series_id") != "1":
+        sid = request.args.get("series_id")
+
+        if sid not in categories:
             return jsonify({})
+
+        entries = [
+            (mid, item)
+            for mid, item in movies().items()
+            if item["category"] == sid
+        ]
+
         return jsonify({
             "info": {
-                "name": "Open Film Collection",
+                "name": categories[sid] + " Collection",
                 "cover": "",
-                "plot": "Open films",
-                "category_id": "3"
+                "category_id": "20"
             },
             "seasons": [{
                 "season_number": 1,
-                "name": "Season 1",
-                "episode_count": 3
+                "name": "Collection",
+                "episode_count": len(entries)
             }],
             "episodes": {
                 "1": [
                     {
-                        "id": str(i),
+                        "id": str(mid),
                         "episode_num": n,
-                        "title": episode["name"],
+                        "title": item["name"],
                         "container_extension": "mp4",
                         "season": 1,
                         "info": {},
-                        "direct_source": ""
+                        "direct_source": item["url"]
                     }
-                    for n, (i, episode)
-                    in enumerate(episodes.items(), 1)
+                    for n, (mid, item)
+                    in enumerate(entries, 1)
                 ]
             }
         })
@@ -215,6 +375,7 @@ def api():
 def live(user, password, stream):
     if not authorised(user, password):
         abort(403)
+
     try:
         index = int(stream.split(".")[0]) - 1
         if index < 0:
@@ -224,21 +385,14 @@ def live(user, password, stream):
         abort(404)
 
 @app.route("/movie/<user>/<password>/<stream>")
-def movie(user, password, stream):
+@app.route("/series/<user>/<password>/<stream>")
+def video(user, password, stream):
     if not authorised(user, password):
         abort(403)
+
     try:
         mid = int(stream.split(".")[0])
-        return redirect(movies[mid]["url"])
-    except (ValueError, KeyError):
+    except ValueError:
         abort(404)
 
-@app.route("/series/<user>/<password>/<stream>")
-def series(user, password, stream):
-    if not authorised(user, password):
-        abort(403)
-    try:
-        eid = int(stream.split(".")[0])
-        return redirect(episodes[eid]["url"])
-    except (ValueError, KeyError):
-        abort(404)
+    return redirect(movie_url(mid))
