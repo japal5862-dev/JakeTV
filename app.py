@@ -31,7 +31,7 @@ def channels():
     for line in lines:
         line = line.strip()
         if line.startswith("#EXTINF"):
-        name = re.split(r',(?=(?:[^"]*"[^"]*")*[^"]*$)', line, maxsplit=1)[-1].strip()
+            name = line.rsplit(",", 1)[-1].strip()
         elif line.startswith(("https://", "http://")):
             items.append((name, line))
 
