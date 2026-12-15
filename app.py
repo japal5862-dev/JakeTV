@@ -10,19 +10,32 @@ def authorised(user, password):
         and user == os.getenv("TV_USERNAME")
         and password == os.getenv("TV_PASSWORD")
     )
-
+from functools import lru_cache
+@lru_cache(maxsize=1)   
 def channels():
+    from urllib.request import urlopen
+
     items = []
     name = ""
-    with open("JakeTV.m3u", encoding="utf-8-sig") as f:
-        for line in f:
-            line = line.strip()
-            if line.startswith("#EXTINF"):
-                name = line.split(",", 1)[-1]
-            elif line.startswith(("https://", "http://")):
-                items.append((name, line))
-    return items
 
+    with open("JakeTV.m3u", encoding="utf-8-sig") as f:
+        lines = f.readlines()
+
+    try:
+        url = "https://iptv-org.github.io/iptv/languages/eng.m3u"
+        with urlopen(url, timeout=10) as response:
+            lines += response.read().decode("utf-8").splitlines()
+    except Exception:
+        pass
+
+    for line in lines:
+        line = line.strip()
+        if line.startswith("#EXTINF"):
+            name = line.split(",", 1)[-1]
+        elif line.startswith(("https://", "http://")):
+            items.append((name, line))
+
+    return items
 @app.route("/")
 def home():
     return "JakeTV is online"
