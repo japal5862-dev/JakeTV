@@ -11,7 +11,10 @@ from flask import Flask, request, jsonify, redirect, abort
 
 app = Flask(__name__)
 
-VERSION = "3.3"
+VERSION = "4.0"
+TARGET = 1000
+MAX_PAGES = 10
+PAGE_SIZE = 500
 
 def authorised(user, password):
     return (
@@ -22,10 +25,10 @@ def authorised(user, password):
 
 def fetch_json(url):
     req = Request(url, headers={
-        "User-Agent": "JakeTV/3.3",
+        "User-Agent": "JakeTV/4.0",
         "Accept": "application/json"
     })
-    with urlopen(req, timeout=10) as response:
+    with urlopen(req, timeout=15) as response:
         return json.load(response)
 
 @lru_cache(maxsize=1)
@@ -65,23 +68,33 @@ categories = {
     "9": "Animation",
     "10": "Classic Television",
     "11": "UFO and Mysteries",
-    "12": "Other Films"
+    "12": "Other Films",
+    "13": "Action and Adventure",
+    "14": "Drama",
+    "15": "Nature and Wildlife",
+    "16": "War and Military",
+    "17": "Technology"
 }
 
 def category(title):
     title = title.lower()
 
     keywords = {
-        "11": ["ufo", "alien", "flying saucer"],
-        "6": ["history", "ancient", "egypt", "archaeology"],
+        "11": ["ufo", "alien", "flying saucer", "paranormal"],
+        "6": ["history", "ancient", "egypt", "archaeology", "pyramid", "civilization"],
         "3": ["science fiction", "sci-fi"],
-        "7": ["space", "nasa", "astronomy", "science"],
-        "4": ["horror", "vampire", "monster"],
-        "5": ["comedy", "comedian"],
+        "7": ["space", "nasa", "astronomy", "science", "universe"],
+        "4": ["horror", "vampire", "monster", "zombie"],
+        "5": ["comedy", "comedian", "humor"],
         "9": ["cartoon", "animation", "animated"],
         "10": ["television", "tv series"],
+        "15": ["wildlife", "nature", "animals"],
+        "16": ["military", "world war", "battle"],
+        "17": ["technology", "engineering", "computer"],
+        "13": ["action", "adventure"],
+        "14": ["drama"],
         "8": ["documentary"],
-        "2": ["classic", "feature film"]
+        "2": ["classic", "feature film", "silent film"]
     }
 
     for cid, words in keywords.items():
@@ -121,18 +134,22 @@ catalogue = {
         "category": "12",
         "icon": "",
         "creator": "",
-        "license": "CC0"
+        "license": "CC0",
+        "description": "Playback test video"
     }
 }
 
 catalogue_time = 0
 loading = False
+current_page = 0
+checked = 0
+last_error = ""
 catalogue_lock = Lock()
 
 def check_video(url):
     try:
         req = Request(url, headers={
-            "User-Agent": "JakeTV/3.3",
+            "User-Agent": "JakeTV/4.0",
             "Range": "bytes=0-1023"
         })
 
@@ -161,6 +178,12 @@ def prepare_movie(doc):
 
         if not open_license(doc.get("licenseurl", "")):
             return None
+
+        mid = stable_id(identifier)
+
+        with catalogue_lock:
+            if mid in catalogue:
+                return None
 
         data = fetch_json(
             "https://archive.org/metadata/"
@@ -210,7 +233,7 @@ def prepare_movie(doc):
             title = str(doc.get("title", identifier))
             subject = str(doc.get("subject", ""))
 
-            return stable_id(identifier), {
+            return mid, {
                 "name": title,
                 "url": url,
                 "category": category(title + " " + subject),
@@ -219,62 +242,98 @@ def prepare_movie(doc):
                     + quote(identifier, safe="")
                 ),
                 "creator": str(metadata.get("creator", "")),
-                "license": str(metadata.get("licenseurl", ""))
+                "license": str(metadata.get("licenseurl", "")),
+                "description": str(
+                    metadata.get("description", "")
+                )[:1500]
             }
 
-    except Exception as error:
-        print("Skipped video:", repr(error), flush=True)
+    except Exception:
+        return None
 
     return None
 
 def import_catalogue():
     global catalogue_time, loading
+    global current_page, checked, last_error
+
+    checked = 0
+    last_error = ""
 
     try:
-        params = urlencode({
-            "q": "mediatype:movies AND licenseurl:[* TO *]",
-            "fl[]": [
-                "identifier",
-                "title",
-                "subject",
-                "licenseurl"
-            ],
-            "rows": 500,
-            "page": 1,
-            "output": "json"
-        }, doseq=True)
+        for page in range(1, MAX_PAGES + 1):
 
-        data = fetch_json(
-            "https://archive.org/advancedsearch.php?"
-            + params
-        )
+            current_page = page
 
-        if "response" not in data:
-            raise ValueError(str(data)[:500])
+            if len(catalogue) - 1 >= TARGET:
+                break
 
-        docs = [
-            doc for doc in data["response"]["docs"]
-            if open_license(doc.get("licenseurl", ""))
-        ]
+            params = urlencode({
+                "q": "mediatype:movies AND licenseurl:[* TO *]",
+                "fl[]": [
+                    "identifier",
+                    "title",
+                    "subject",
+                    "licenseurl"
+                ],
+                "sort[]": "identifier asc",
+                "rows": PAGE_SIZE,
+                "page": page,
+                "output": "json"
+            }, doseq=True)
 
-        print("Checking candidates:", len(docs), flush=True)
+            data = fetch_json(
+                "https://archive.org/advancedsearch.php?"
+                + params
+            )
 
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            for result in executor.map(prepare_movie, docs):
-                if result:
-                    mid, item = result
+            if "response" not in data:
+                raise ValueError(str(data)[:500])
 
-                    with catalogue_lock:
-                        catalogue[mid] = item
+            docs = data["response"]["docs"]
 
-        print(
-            "Validated movies:",
-            len(catalogue) - 1,
-            flush=True
-        )
+            if not docs:
+                break
+
+            eligible = [
+                doc for doc in docs
+                if open_license(doc.get("licenseurl", ""))
+            ]
+
+            print(
+                "Page", page,
+                "Candidates:", len(eligible),
+                flush=True
+            )
+
+            with ThreadPoolExecutor(max_workers=4) as executor:
+
+                for result in executor.map(
+                    prepare_movie, eligible
+                ):
+                    checked += 1
+
+                    if result:
+                        mid, item = result
+
+                        with catalogue_lock:
+                            if len(catalogue) - 1 < TARGET:
+                                catalogue[mid] = item
+
+            print(
+                "Validated movies:",
+                len(catalogue) - 1,
+                flush=True
+            )
+
+            if len(docs) < PAGE_SIZE:
+                break
+
+            time.sleep(3)
 
     except Exception as error:
-        print("Import error:", repr(error), flush=True)
+        last_error = repr(error)[:500]
+        print("Import error:", last_error, flush=True)
 
     finally:
         with catalogue_lock:
@@ -287,6 +346,7 @@ def movies():
     with catalogue_lock:
         if (
             not loading
+            and len(catalogue) - 1 < TARGET
             and time.time() - catalogue_time > 3600
         ):
             loading = True
@@ -310,10 +370,16 @@ def active_categories():
         if cid in used
     }
 
+def collection_cover(cid):
+    for item in movies().values():
+        if item["category"] == cid and item["icon"]:
+            return item["icon"]
+    return ""
+
 @app.route("/")
 def home():
     movies()
-    return "JakeTV 3.3 is online"
+    return "JakeTV 4.0 is online"
 
 @app.route("/status")
 def status():
@@ -322,7 +388,12 @@ def status():
     return jsonify({
         "version": VERSION,
         "movies": len(items) - 1,
-        "loading": loading
+        "target": TARGET,
+        "loading": loading,
+        "page": current_page,
+        "maximum_pages": MAX_PAGES,
+        "checked": checked,
+        "last_error": last_error
     })
 
 @app.route("/player_api.php")
@@ -400,7 +471,8 @@ def api():
             "info": {
                 "name": item["name"],
                 "plot": (
-                    "Creator: " + item["creator"]
+                    item["description"]
+                    + " Creator: " + item["creator"]
                     + " License: " + item["license"]
                 ),
                 "movie_image": item["icon"],
@@ -428,8 +500,8 @@ def api():
                 "num": int(cid),
                 "name": name + " Collection",
                 "series_id": int(cid),
-                "cover": "",
-                "plot": "Openly licensed videos",
+                "cover": collection_cover(cid),
+                "plot": "Openly licensed video collection",
                 "category_id": "20",
                 "rating": "",
                 "last_modified": "1767225600"
@@ -452,7 +524,7 @@ def api():
         return jsonify({
             "info": {
                 "name": categories[sid] + " Collection",
-                "cover": "",
+                "cover": collection_cover(sid),
                 "category_id": "20"
             },
             "seasons": [{
@@ -471,8 +543,9 @@ def api():
                         "info": {
                             "movie_image": item["icon"],
                             "plot": (
-                                item["creator"] + " "
-                                + item["license"]
+                                item["description"]
+                                + " Creator: " + item["creator"]
+                                + " License: " + item["license"]
                             )
                         },
                         "direct_source": item["url"]
