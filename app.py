@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify, redirect, abort
 
 app = Flask(__name__)
 
-VERSION = "5.0"
+VERSION = "5.1"
 TARGET = 5000
 PAGE_SIZE = 250
 MAX_PAGES = 80
@@ -325,10 +325,13 @@ def prepare_video(doc):
             }
 
             match = re.search(
-                r"(.+?)\s*[-_. ]*S(\d{1,2})E(\d{1,3})",
+                r"(.+?)\s*[-_. ]*(?:S|Season\s*)(\d{1,2})\s*[-_. ]*(?:E|Episode\s*)(\d{1,3})",
                 title,
                 re.I
             )
+
+            if not match:
+                match = re.search(r"(.+?)\s*[-_. ]+(\d{1,2})x(\d{1,3})\b", title, re.I)
 
             if match:
                 item["series"] = match.group(1).strip()
@@ -495,6 +498,8 @@ def categories(items):
         for item in items.values()
     })
 
+    groups.sort(key=lambda group: (not group.upper().startswith(("UK |", "GB |")), group.casefold()))
+
     return [
         {
             "category_id": category_id(group),
@@ -523,7 +528,7 @@ def description(item):
 @app.route("/")
 def home():
     ensure_loaded()
-    return "JakeTV 5.0 Ultimate Edition is online"
+    return f"JakeTV {VERSION} Ultimate Edition is online"
 
 @app.route("/status")
 def status():
