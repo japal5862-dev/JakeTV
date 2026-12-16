@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify, redirect, abort
 
 app = Flask(__name__)
 
-VERSION = "5.1"
+VERSION = "5.2"
 TARGET = 5000
 PAGE_SIZE = 250
 MAX_PAGES = 80
@@ -380,9 +380,53 @@ def add_video(mid, item):
 
             SERIES[sid]["episodes"][mid] = item
 
+
+def catalogue_request(query="", payload=None):
+    base = os.getenv("SUPABASE_URL", "").rstrip("/")
+    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    if not base or not key:
+        return None
+    headers = {"apikey": key, "Content-Type": "application/json",
+               "Prefer": "resolution=merge-duplicates,return=minimal"}
+    if not key.startswith("sb_secret_"):
+        headers["Authorization"] = "Bearer " + key
+    req = Request(base + "/rest/v1/jaketv_catalogue" + query,
+                  data=json.dumps(payload).encode() if payload is not None else None,
+                  headers=headers)
+    with urlopen(req, timeout=20) as response:
+        raw = response.read()
+        return json.loads(raw) if raw else True
+
+def save_catalogue():
+    try:
+        with LOCK:
+            data = {"live": LIVE.copy(), "movies": MOVIES.copy()}
+        result = catalogue_request("?on_conflict=id", {"id": 1, "data": data})
+        STATE["cache"] = "saved" if result else "not configured"
+    except Exception as error:
+        STATE["cache"] = "write failed: " + type(error).__name__
+
+def restore_catalogue():
+    try:
+        rows = catalogue_request("?id=eq.1&select=data")
+        if not rows:
+            return
+        data = rows[0]["data"]
+        with LOCK:
+            LIVE.update({int(k): v for k, v in data.get("live", {}).items()})
+            for k, item in data.get("movies", {}).items():
+                add_video(int(k), item)
+        STATE["cache"] = "restored"
+    except Exception as error:
+        STATE["cache"] = "read failed: " + type(error).__name__
+
+
 def refresh():
     try:
+        if not MOVIES:
+            restore_catalogue()
         load_live()
+        save_catalogue()
 
         queries = [
             "mediatype:movies AND collection:feature_films AND licenseurl:[* TO *]",
@@ -459,6 +503,7 @@ def refresh():
                         flush=True
                     )
 
+                    save_catalogue()
                     time.sleep(3)
 
                 if len(finished) == len(queries):
@@ -468,6 +513,7 @@ def refresh():
         STATE["error"] = str(error)[:300]
 
     finally:
+        save_catalogue()
         with LOCK:
             STATE["updated"] = time.time()
             STATE["loading"] = False
@@ -543,7 +589,8 @@ def status():
         "loading": STATE["loading"],
         "checked": STATE["checked"],
         "page": STATE["page"],
-        "last_error": STATE["error"]
+        "last_error": STATE["error"],
+        "catalogue_cache": STATE.get("cache", "pending")
     })
 
 @app.route("/player_api.php")
