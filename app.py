@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify, redirect, abort
 
 app = Flask(__name__)
 
-VERSION = "5.2"
+VERSION = "5.3"
 TARGET = 5000
 PAGE_SIZE = 250
 MAX_PAGES = 80
@@ -137,7 +137,7 @@ def genre(text):
 
     return "Other Videos"
 
-def parse_live(text, output, seen):
+def parse_live(text, output, seen, force_uk=False):
     info = ""
 
     for line in text.splitlines():
@@ -171,6 +171,12 @@ def parse_live(text, output, seen):
                 if len(country) == 2:
                     group = country.upper() + " | " + group
 
+            if force_uk or tvg.lower().endswith((".uk", ".gb")) or group.upper().startswith(("UK |", "GB |")):
+                label = group.lower()
+                kinds = (("sport", "Sports"), ("news", "News"), ("document", "Documentaries"), ("movie", "Movies"), ("kids", "Kids"), ("music", "Music"))
+                kind = next((v for k, v in kinds if k in label), "Entertainment")
+                group = "01 UK | " + kind
+
             sid = uid("live:" + line)
 
             output[sid] = {
@@ -186,6 +192,12 @@ def parse_live(text, output, seen):
 def load_live():
     output = {}
     seen = set()
+
+    try:
+        data = fetch("https://iptv-org.github.io/iptv/countries/uk.m3u").decode("utf-8", errors="replace")
+        parse_live(data, output, seen, force_uk=True)
+    except Exception as error:
+        STATE["error"] = "UK playlist: " + str(error)[:250]
 
     try:
         with open(
@@ -544,7 +556,7 @@ def categories(items):
         for item in items.values()
     })
 
-    groups.sort(key=lambda group: (not group.upper().startswith(("UK |", "GB |")), group.casefold()))
+    groups.sort(key=lambda group: (not group.upper().startswith(("01 UK |", "UK |", "GB |")), group.casefold()))
 
     return [
         {
