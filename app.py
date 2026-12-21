@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify, redirect, abort
 
 app = Flask(__name__)
 
-VERSION = "5.4"
+VERSION = "5.4.1"
 TARGET = 5000
 PAGE_SIZE = 250
 MAX_PAGES = 80
@@ -875,6 +875,13 @@ def refresh_epg():
         root = ET.fromstring(raw)
         if root.tag != "tv":
             raise ValueError("Not an XMLTV guide")
+        aliases = {}
+        for ch in root.findall("channel"):
+            cid = ch.get("id", "").casefold()
+            for name in ch.findall("display-name"):
+                key = epg_normalize(name.text or "")
+                if key:
+                    aliases.setdefault(key, set()).add(cid)
         programmes = {}
         for p in root.findall("programme"):
             try:
@@ -889,7 +896,7 @@ def refresh_epg():
         for entries in programmes.values():
             entries.sort(key=lambda e: e[0])
         with EPG_LOCK:
-            EPG.update(xml=raw, programmes=programmes, updated=time.time(), error="")
+            EPG.update(xml=raw, programmes=programmes, aliases=aliases, updated=time.time(), error="")
     except Exception as error:
         with EPG_LOCK:
             EPG.update(error=str(error)[:200], updated=time.time())
@@ -903,13 +910,31 @@ def ensure_epg():
             EPG["loading"] = True
             Thread(target=refresh_epg, daemon=True).start()
 
+def epg_normalize(name):
+    return re.sub(r"[^a-z0-9]", "", name.casefold())
+
+def epg_match(item):
+    channel = item.get("epg", "").casefold()
+    if channel in EPG["programmes"]:
+        return channel
+    # Restrict name fallback to UK channels to avoid cross-country collisions.
+    if not item.get("group", "").startswith("01 UK |"):
+        return ""
+    key = epg_normalize(item.get("name", ""))
+    matches = EPG.get("aliases", {}).get(key, set())
+    if len(matches) == 1:
+        cid = next(iter(matches))
+        if cid in EPG["programmes"]:
+            return cid
+    return ""
+
 def epg_response():
     ensure_epg()
     item = snapshot(LIVE).get(request.args.get("stream_id", type=int), {})
     channel = item.get("epg", "")
     limit = max(1, min(100, request.args.get("limit", default=4, type=int)))
     with EPG_LOCK:
-        entries = list(EPG["programmes"].get(channel.casefold(), []))
+        entries = list(EPG["programmes"].get(epg_match(item), []))
     def enc(value):
         return base64.b64encode(value.encode("utf-8")).decode("ascii")
     rows = []
@@ -945,5 +970,7 @@ def epg_status():
         ids = set(EPG["programmes"])
         result = {"loading": EPG["loading"], "updated": EPG["updated"],
                   "guide_channels": len(ids), "error": EPG["error"]}
-    result["matched_streams"] = sum(bool(i.get("epg")) and i["epg"].casefold() in ids for i in snapshot(LIVE).values())
+    live = snapshot(LIVE)
+    with EPG_LOCK:
+        result["matched_streams"] = sum(bool(epg_match(i)) for i in live.values())
     return jsonify(result)
