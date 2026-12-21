@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify, redirect, abort
 
 app = Flask(__name__)
 
-VERSION = "5.3"
+VERSION = "5.4"
 TARGET = 5000
 PAGE_SIZE = 250
 MAX_PAGES = 80
@@ -617,6 +617,7 @@ def api():
 
     ensure_loaded()
 
+    ensure_epg()
     action = request.args.get("action", "")
     cat = request.args.get("category_id")
 
@@ -645,7 +646,7 @@ def api():
         "get_short_epg",
         "get_simple_data_table"
     ):
-        return jsonify({"epg_listings": []})
+        return epg_response()
 
     if action == "get_vod_categories":
         return jsonify(categories(snapshot(MOVIES)))
@@ -843,8 +844,9 @@ def playlist():
         group = item["group"].replace('"', "")
         icon = item["icon"].replace('"', "")
 
+        epg = item.get("epg", "").replace('"', "")
         lines.append(
-            f'#EXTINF:-1 tvg-logo="{icon}" '
+            f'#EXTINF:-1 tvg-id="{epg}" tvg-logo="{icon}" '
             f'group-title="{group}",{name}'
         )
 
@@ -854,3 +856,94 @@ def playlist():
         "\n".join(lines),
         mimetype="audio/x-mpegurl"
     )
+
+# Independent XMLTV cache; only exact channel IDs are matched.
+import gzip
+import base64
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+
+EPG_LOCK = RLock()
+EPG = {"xml": b"", "programmes": {}, "updated": 0, "loading": False, "error": ""}
+
+def refresh_epg():
+    try:
+        source = os.getenv("EPG_SOURCE", "https://teleonline.github.io/epg/epg.xml.gz")
+        raw = fetch(source, timeout=60)
+        if raw.startswith(b"\x1f\x8b"):
+            raw = gzip.decompress(raw)
+        root = ET.fromstring(raw)
+        if root.tag != "tv":
+            raise ValueError("Not an XMLTV guide")
+        programmes = {}
+        for p in root.findall("programme"):
+            try:
+                start = int(datetime.strptime(p.get("start", ""), "%Y%m%d%H%M%S %z").timestamp())
+                stop = int(datetime.strptime(p.get("stop", ""), "%Y%m%d%H%M%S %z").timestamp())
+            except ValueError:
+                continue
+            if stop <= time.time():
+                continue
+            channel = p.get("channel", "")
+            programmes.setdefault(channel.casefold(), []).append((start, stop, p))
+        for entries in programmes.values():
+            entries.sort(key=lambda e: e[0])
+        with EPG_LOCK:
+            EPG.update(xml=raw, programmes=programmes, updated=time.time(), error="")
+    except Exception as error:
+        with EPG_LOCK:
+            EPG.update(error=str(error)[:200], updated=time.time())
+    finally:
+        with EPG_LOCK:
+            EPG["loading"] = False
+
+def ensure_epg():
+    with EPG_LOCK:
+        if not EPG["loading"] and time.time() - EPG["updated"] > (21600 if EPG["xml"] else 300):
+            EPG["loading"] = True
+            Thread(target=refresh_epg, daemon=True).start()
+
+def epg_response():
+    ensure_epg()
+    item = snapshot(LIVE).get(request.args.get("stream_id", type=int), {})
+    channel = item.get("epg", "")
+    limit = max(1, min(100, request.args.get("limit", default=4, type=int)))
+    with EPG_LOCK:
+        entries = list(EPG["programmes"].get(channel.casefold(), []))
+    def enc(value):
+        return base64.b64encode(value.encode("utf-8")).decode("ascii")
+    rows = []
+    for start, stop, p in entries:
+        if stop <= time.time():
+            continue
+        rows.append({"id": str(uid(channel + str(start))), "epg_id": channel,
+                     "channel_id": channel, "title": enc(p.findtext("title", "")),
+                     "description": enc(p.findtext("desc", "")),
+                     "start": datetime.fromtimestamp(start, timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                     "end": datetime.fromtimestamp(stop, timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                     "start_timestamp": str(start), "stop_timestamp": str(stop),
+                     "now_playing": int(start <= time.time() < stop), "has_archive": 0})
+        if len(rows) >= limit:
+            break
+    return jsonify({"epg_listings": rows})
+
+@app.route("/xmltv.php")
+def xmltv():
+    if not authorised(request.args.get("username"), request.args.get("password")):
+        abort(403)
+    ensure_epg()
+    with EPG_LOCK:
+        raw = EPG["xml"]
+    if not raw:
+        return app.response_class("<tv/>", mimetype="application/xml", status=503)
+    return app.response_class(raw, mimetype="application/xml")
+
+@app.route("/epg-status")
+def epg_status():
+    ensure_epg()
+    with EPG_LOCK:
+        ids = set(EPG["programmes"])
+        result = {"loading": EPG["loading"], "updated": EPG["updated"],
+                  "guide_channels": len(ids), "error": EPG["error"]}
+    result["matched_streams"] = sum(bool(i.get("epg")) and i["epg"].casefold() in ids for i in snapshot(LIVE).values())
+    return jsonify(result)
