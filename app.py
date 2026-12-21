@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify, redirect, abort
 
 app = Flask(__name__)
 
-VERSION = "5.4.3"
+VERSION = "5.4.4"
 TARGET = 5000
 PAGE_SIZE = 250
 MAX_PAGES = 80
@@ -911,21 +911,31 @@ def ensure_epg():
             Thread(target=refresh_epg, daemon=True).start()
 
 def epg_normalize(name):
-    return re.sub(r"[^a-z0-9]", "", name.casefold())
+    name = re.sub(r"\[[^\]]*\]|\(\d{3,4}p\)", "", name.casefold())
+    return re.sub(r"[^a-z0-9]", "", name)
 
 def epg_match(item):
     channel = item.get("epg", "").casefold()
-    if channel in EPG["programmes"]:
+    programmes = EPG["programmes"]
+    if channel in programmes:
         return channel
-    # Restrict name fallback to UK channels to avoid cross-country collisions.
     if not item.get("group", "").startswith("01 UK |"):
         return ""
+    match = re.fullmatch(r"([a-z0-9]+)\.(?:uk|gb)(?:@([a-z0-9]+))?", channel)
+    if match:
+        base, region = match.groups()
+        region = region or ""
+        if region in ("sd", "hd", "uk"):
+            region = ""
+        for candidate in (base + region + ".uk", base + region + "hd.uk"):
+            if candidate in programmes:
+                return candidate
     key = epg_normalize(item.get("name", ""))
-    matches = EPG.get("aliases", {}).get(key, set())
-    if len(matches) == 1:
-        cid = next(iter(matches))
-        if cid in EPG["programmes"]:
-            return cid
+    for candidate in (key, re.sub(r"(?:uk)?(?:hd|sd)$", "", key)):
+        matches = EPG.get("aliases", {}).get(candidate, set())
+        valid = matches.intersection(programmes)
+        if len(valid) == 1:
+            return next(iter(valid))
     return ""
 
 def epg_response():
