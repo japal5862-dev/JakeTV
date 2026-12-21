@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify, redirect, abort
 
 app = Flask(__name__)
 
-VERSION = "5.4.2"
+VERSION = "5.4.3"
 TARGET = 5000
 PAGE_SIZE = 250
 MAX_PAGES = 80
@@ -975,3 +975,22 @@ def epg_status():
     with EPG_LOCK:
         result["matched_streams"] = sum(bool(epg_match(i)) for i in live.values())
     return jsonify(result)
+
+@app.route("/epg-diagnostics")
+def epg_diagnostics():
+    ensure_loaded()
+    ensure_epg()
+    live = snapshot(LIVE)
+    uk = [i for i in live.values() if i.get("group", "").startswith("01 UK |") or i.get("epg", "").lower().endswith((".uk", ".gb"))]
+    with EPG_LOCK:
+        aliases = EPG.get("aliases", {})
+        guide = sorted(EPG["programmes"])
+        return jsonify({
+            "live_loading": STATE["loading"],
+            "epg_loading": EPG["loading"],
+            "uk_count": len(uk),
+            "uk_sample": [{"name": i.get("name"), "id": i.get("epg")} for i in uk[:40]],
+            "guide_ids": guide[:40],
+            "guide_names": sorted(aliases)[:60],
+            "matched_uk": sum(bool(epg_match(i)) for i in uk)
+        })
