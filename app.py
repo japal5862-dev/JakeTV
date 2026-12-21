@@ -12,8 +12,8 @@ from flask import Flask, request, jsonify, redirect, abort
 
 app = Flask(__name__)
 
-VERSION = "5.4.4"
-TARGET = 5000
+VERSION = "5.5"
+TARGET = 500
 PAGE_SIZE = 250
 MAX_PAGES = 80
 REFRESH = 86400
@@ -412,7 +412,7 @@ def catalogue_request(query="", payload=None):
 def save_catalogue():
     try:
         with LOCK:
-            data = {"live": LIVE.copy(), "movies": MOVIES.copy()}
+            data = {"live": LIVE.copy(), "movies": MOVIES.copy(), "quality_schema": 1}
         result = catalogue_request("?on_conflict=id", {"id": 1, "data": data})
         STATE["cache"] = "saved" if result else "not configured"
     except Exception as error:
@@ -426,7 +426,7 @@ def restore_catalogue():
         data = rows[0]["data"]
         with LOCK:
             LIVE.update({int(k): v for k, v in data.get("live", {}).items()})
-            for k, item in data.get("movies", {}).items():
+            for k, item in (data.get("movies", {}) if data.get("quality_schema") == 1 else {}).items():
                 add_video(int(k), item)
         STATE["cache"] = "restored"
     except Exception as error:
@@ -440,86 +440,7 @@ def refresh():
         load_live()
         save_catalogue()
 
-        queries = [
-            "mediatype:movies AND collection:feature_films AND licenseurl:[* TO *]",
-            "mediatype:movies AND collection:classic_tv AND licenseurl:[* TO *]",
-            "mediatype:movies AND (subject:history OR subject:documentary OR subject:archaeology) AND licenseurl:[* TO *]",
-            "mediatype:movies AND licenseurl:[* TO *]"
-        ]
-
-        finished = set()
-
-        with ThreadPoolExecutor(max_workers=4) as pool:
-
-            for page in range(1, MAX_PAGES + 1):
-
-                STATE["page"] = page
-
-                for query in queries:
-
-                    if query in finished:
-                        continue
-
-                    if len(MOVIES) >= TARGET:
-                        return
-
-                    params = urlencode({
-                        "q": query,
-                        "fl[]": [
-                            "identifier",
-                            "title",
-                            "licenseurl"
-                        ],
-                        "sort[]": "identifier asc",
-                        "rows": PAGE_SIZE,
-                        "page": page,
-                        "output": "json"
-                    }, doseq=True)
-
-                    try:
-                        data = fetch_json(
-                            "https://archive.org/advancedsearch.php?"
-                            + params
-                        )
-
-                        docs = data["response"]["docs"]
-
-                    except Exception as error:
-                        STATE["error"] = str(error)[:300]
-                        time.sleep(5)
-                        continue
-
-                    if len(docs) < PAGE_SIZE:
-                        finished.add(query)
-
-                    eligible = [
-                        doc for doc in docs
-                        if open_license(
-                            doc.get("licenseurl", "")
-                        )
-                    ]
-
-                    for result in pool.map(
-                        prepare_video, eligible
-                    ):
-                        STATE["checked"] += 1
-
-                        if result:
-                            add_video(*result)
-
-                    print(
-                        "JakeTV",
-                        len(LIVE), "live",
-                        len(MOVIES), "videos",
-                        len(SERIES), "series",
-                        flush=True
-                    )
-
-                    save_catalogue()
-                    time.sleep(3)
-
-                if len(finished) == len(queries):
-                    break
+        load_curated_films()
 
     except Exception as error:
         STATE["error"] = str(error)[:300]
@@ -1004,3 +925,41 @@ def epg_diagnostics():
             "guide_names": sorted(aliases)[:60],
             "matched_uk": sum(bool(epg_match(i)) for i in uk)
         })
+
+def load_curated_films():
+    # Use Wikidata film metadata to select documented feature films.
+    query = """SELECT DISTINCT ?film ?filmLabel ?archive ?minutes WHERE {
+      ?film wdt:P31 wd:Q11424; wdt:P2047 ?minutes; wdt:P57 ?director;
+            wdt:P724 ?archive; wdt:P161 ?actor.
+      FILTER(?minutes >= 60)
+      SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+    } LIMIT 2000"""
+    url = "https://query.wikidata.org/sparql?" + urlencode({"query": query, "format": "json"})
+    req = Request(url, headers={"User-Agent": "JakeTV/5.5 (personal film catalogue)", "Accept": "application/sparql-results+json"})
+    with urlopen(req, timeout=90) as response:
+        rows = json.load(response)["results"]["bindings"]
+    seen = set()
+    for row in rows:
+        if len(MOVIES) >= TARGET:
+            break
+        ident = row["archive"]["value"]
+        film = row["film"]["value"]
+        if film in seen:
+            continue
+        try:
+            meta = fetch_json("https://archive.org/metadata/" + quote(ident, safe="")).get("metadata", {})
+            # Explicit worldwide reusable CC licenses only; US-only public domain is insufficient.
+            license_value = str(meta.get("licenseurl", "")).lower().replace("http://", "https://")
+            if not license_value.startswith(("https://creativecommons.org/licenses/by/", "https://creativecommons.org/licenses/by-sa/", "https://creativecommons.org/publicdomain/zero/")):
+                continue
+            result = prepare_video({"identifier": ident, "title": row["filmLabel"]["value"], "licenseurl": meta.get("licenseurl")})
+            STATE["checked"] += 1
+            if result:
+                mid, item = result
+                item["series"] = ""
+                add_video(mid, item)
+                seen.add(film)
+                if len(MOVIES) % 10 == 0:
+                    save_catalogue()
+        except Exception:
+            continue
