@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify, redirect, abort
 
 app = Flask(__name__)
 
-VERSION = "5.4.1"
+VERSION = "5.4.2"
 TARGET = 5000
 PAGE_SIZE = 250
 MAX_PAGES = 80
@@ -868,7 +868,7 @@ EPG = {"xml": b"", "programmes": {}, "updated": 0, "loading": False, "error": ""
 
 def refresh_epg():
     try:
-        source = os.getenv("EPG_SOURCE", "https://teleonline.github.io/epg/epg.xml.gz")
+        source = os.getenv("EPG_SOURCE", "https://raw.githubusercontent.com/dp247/Freeview-EPG/master/epg.xml")
         raw = fetch(source, timeout=60)
         if raw.startswith(b"\x1f\x8b"):
             raw = gzip.decompress(raw)
@@ -965,6 +965,7 @@ def xmltv():
 
 @app.route("/epg-status")
 def epg_status():
+    ensure_loaded()
     ensure_epg()
     with EPG_LOCK:
         ids = set(EPG["programmes"])
