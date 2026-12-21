@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify, redirect, abort
 
 app = Flask(__name__)
 
-VERSION = "5.5"
+VERSION = "5.5.1"
 TARGET = 500
 PAGE_SIZE = 250
 MAX_PAGES = 80
@@ -440,6 +440,7 @@ def refresh():
         load_live()
         save_catalogue()
 
+        STATE["error"] = ""
         load_curated_films()
 
     except Exception as error:
@@ -455,7 +456,7 @@ def ensure_loaded():
     with LOCK:
         if (
             not STATE["loading"]
-            and time.time() - STATE["updated"] > REFRESH
+            and time.time() - STATE["updated"] > (max(300, STATE.get("retry_delay", 300)) if STATE.get("error") else REFRESH)
         ):
             STATE["loading"] = True
 
@@ -936,8 +937,23 @@ def load_curated_films():
     } LIMIT 2000"""
     url = "https://query.wikidata.org/sparql?" + urlencode({"query": query, "format": "json"})
     req = Request(url, headers={"User-Agent": "JakeTV/5.5 (personal film catalogue)", "Accept": "application/sparql-results+json"})
-    with urlopen(req, timeout=90) as response:
-        rows = json.load(response)["results"]["bindings"]
+    from urllib.error import HTTPError
+    try:
+        with urlopen(req, timeout=90) as response:
+            rows = json.load(response)["results"]["bindings"]
+    except HTTPError as error:
+        if error.code == 429:
+            retry = error.headers.get("Retry-After", "300")
+            try:
+                STATE["retry_delay"] = max(300, int(retry))
+            except ValueError:
+                from email.utils import parsedate_to_datetime
+                try:
+                    STATE["retry_delay"] = max(300, int(parsedate_to_datetime(retry).timestamp() - time.time()))
+                except (ValueError, TypeError, OverflowError):
+                    STATE["retry_delay"] = 600
+        raise
+    STATE["retry_delay"] = 300
     seen = set()
     for row in rows:
         if len(MOVIES) >= TARGET:
